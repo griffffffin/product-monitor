@@ -29,6 +29,15 @@ from .scrapers import (
     VintedScraper,
 )
 
+# Sent by every request of the shared session. Keep it a current Firefox: sites
+# turn away browsers they consider outdated. Vinted redirects anything below
+# Firefox 115 to /recommended_browsers (answered 406); the Firefox 91 string
+# used until 2026-12 got that from 2026-11-30 on, for every Vinted request.
+# Measured 2026-12-02: 114 rejected, 115 and later served. 160 = the then
+# current release. Stay with Firefox (vinted.py's headers assume it, see
+# _nav_headers).
+USER_AGENT = "Mozilla/5.0 (X11; Ubuntu; Linux aarch64; rv:160.0) Gecko/20100101 Firefox/160.0"
+
 
 class MultiMarketplaceMonitor:
     # How long the cleanup after a shutdown signal waits for the step that
@@ -259,7 +268,7 @@ class MultiMarketplaceMonitor:
             connector=connector,
             timeout=timeout,
             headers={
-                "User-Agent": "Mozilla/5.0 (X11; Ubuntu; Linux aarch64; rv:91.0) Gecko/20100101 Firefox/91.0",
+                "User-Agent": USER_AGENT,
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
                 "Accept-Language": "hu-HU,hu;q=0.8,en-US;q=0.5,en;q=0.3",
                 "Accept-Encoding": "gzip, deflate",

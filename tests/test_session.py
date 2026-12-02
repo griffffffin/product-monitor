@@ -1,4 +1,4 @@
-"""The shared HTTP session: IPv4 only.
+"""The shared HTTP session: IPv4 only, and a User-Agent the sites accept.
 
 The Pi has no IPv6 route. With both address families allowed, the c-ares
 resolver (aiodns, which aiohttp uses by itself on the Pi) can answer with only
@@ -9,9 +9,11 @@ failure, all searches of a site failing together).
 """
 
 import asyncio
+import re
 import socket
 
 import product_monitor as pm
+from product_monitor import monitor as monitor_module
 
 
 def make_monitor(tmp_path):
@@ -80,3 +82,23 @@ class TestSession:
                 await server.wait_closed()
 
         assert asyncio.run(scenario()) == (200, "ok")
+
+    def test_user_agent_is_a_firefox_vinted_accepts(self, tmp_path):
+        """Vinted redirects Firefox < 115 to /recommended_browsers (406) - the
+        Firefox 91 string broke Vinted from 2026-11-26. And it must stay a
+        Firefox: vinted.py's navigation headers leave out the Chromium-only
+        client hints on that assumption."""
+
+        async def scenario():
+            m = make_monitor(tmp_path)
+            await m.create_session()
+            try:
+                return m.session.headers["User-Agent"]
+            finally:
+                await m.session.close()
+
+        ua = asyncio.run(scenario())
+        assert ua == monitor_module.USER_AGENT
+        match = re.search(r"rv:(\d+)\.0\) Gecko/20100101 Firefox/(\d+)\.0$", ua)
+        assert match and match.group(1) == match.group(2)
+        assert int(match.group(2)) >= 115

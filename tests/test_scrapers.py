@@ -21,8 +21,10 @@ def soup_fragment(html: str):
 
 
 class _FakeResponse:
-    def __init__(self, text):
+    def __init__(self, text, status=200, url=None):
         self._text = text
+        self.status = status
+        self.url = url
 
     async def __aenter__(self):
         return self
@@ -84,6 +86,9 @@ class _FakeSession:
 
     def get(self, url, timeout=None, headers=None):
         self.get_calls.append(url)
+        page = self.pages.get(url, "")
+        if isinstance(page, _FakeResponse):  # a refused page: no cookies either
+            return page
         if url == vinted.BASE_URL and not any(
             c.key == "refresh_token_web" for c in self.cookie_jar
         ):
@@ -91,7 +96,6 @@ class _FakeSession:
                 _cookie("access_token_web", _jwt(time.time() + 86400)),
                 _cookie("refresh_token_web"),
             ]
-        page = self.pages.get(url, "")
         return _FakeResponse(page(self) if callable(page) else page)
 
 
@@ -377,13 +381,21 @@ class TestJofogas:
 
 class TestVinted:
     """Vinted (books only). process_ad_item() takes a single item-card <a>
-    element whose `title` attribute holds all the data, comma-structured:
+    element whose label holds all the data, comma-structured:
         "{title}[, Márka: X], Állapot: {condition}[, Méret: Y], {price} Ft, {total} Ft"
     The price stored is the buyer-protection TOTAL (the last "... Ft"), and the
     accepted condition set is hardcoded (top-3 tiers), like Moly's 5 stars.
+
+    This class uses the card markup served until 2026-11-26 (the label is the
+    anchor's own title); TestVintedLabelledBy reruns every test on the current one.
     """
 
     scraper = pm.VintedScraper(None)
+    STATUS, BRAND = "Állapot", "Márka"
+
+    @staticmethod
+    def card(href, label):
+        return f'<a href="{href}" title="{label}">x</a>'
 
     def item(
         self,
@@ -395,8 +407,8 @@ class TestVinted:
         href=None,
     ):
         href = href or f"/items/{item_id}-george-orwell-1984"
-        title_attr = f"{title}, Állapot: {condition}, {price} Ft, {total} Ft"
-        return soup_fragment(f'<a href="{href}" title="{title_attr}">x</a>')
+        label = f"{title}, {self.STATUS}: {condition}, {price} Ft, {total} Ft"
+        return soup_fragment(self.card(href, label))
 
     def default_cfg(self, **kw):
         kw.setdefault("site", "Vinted")
@@ -459,7 +471,7 @@ class TestVinted:
         assert self.scraper.process_ad_item(frag, self.default_cfg()) is None
 
     def test_strips_brand_segment_from_title(self):
-        frag = self.item(title="Nike pulóver, Márka: Nike", condition="Kiváló")
+        frag = self.item(title=f"Nike pulóver, {self.BRAND}: Nike", condition="Kiváló")
         cfg = self.default_cfg(search_terms=["nike"], max_price=100000)
         ad = self.scraper.process_ad_item(frag, cfg)
         assert ad is not None
@@ -475,6 +487,26 @@ class TestVinted:
         assert (
             self.scraper.build_search_url(cfg)
             == "https://www.vinted.hu/catalog?search_text=r%C3%A9gi+k%C3%B6nyv&order=newest_first"
+        )
+
+
+class TestVintedLabelledBy(TestVinted):
+    """Every TestVinted test again, on the card markup Vinted serves since
+    2026-11-26 (copied from the live page, 2026-12-02): the anchor has no title,
+    its label is the hidden element its aria-labelledby names - next to decoy
+    hidden spans - and the markers are lowercase."""
+
+    STATUS, BRAND = "állapot", "márka"
+
+    @staticmethod
+    def card(href, label):
+        return (
+            f'<a href="{href}?referrer=catalog" class="new-item-box__overlay"'
+            f' aria-labelledby="_R_2q_H1_" target="_self">'
+            f'<span id="_R_2q_H3_-0" hidden="">,</span>'
+            f'<span id="_R_2q_H3_-1" hidden="">,</span>'
+            f'<span id="_R_2q_H1_" hidden="">{label}</span>'
+            f'<div title="{label}" aria-hidden="true"><div></div></div></a>'
         )
 
 
@@ -510,6 +542,37 @@ class TestVintedHelpers:
         msg = vinted.unknown_conditions(html)
         assert msg is not None
         assert "Újszerű" in msg
+
+    def test_extract_condition_token_lowercase_marker(self):
+        # Since 2026-11-26: "állapot:", not "Állapot:".
+        label = "Valami, márka: X, állapot: Új, címkék nélkül, méret: M, 1000.00 Ft, 1150.00 Ft"
+        assert vinted.extract_condition_token(label) == "Új, címkék nélkül"
+
+    @staticmethod
+    def labelled_html(condition, item_id="111", label_id="L1", refs="L1"):
+        label = f"Egy könyv, állapot: {condition}, 1000.00 Ft, 1150.00 Ft"
+        return (
+            f'<a href="/items/{item_id}-egy-konyv" aria-labelledby="{refs}">'
+            f'<span id="{label_id}" hidden="">{label}</span></a>'
+        )
+
+    def test_count_and_conditions_on_labelledby_markup(self):
+        html = self.labelled_html("Kiváló", "1") + self.labelled_html("Újszerű", "2")
+        assert vinted.count_item_cards(html) == 2
+        assert "Újszerű" in vinted.unknown_conditions(html)
+
+    def test_label_reference_list_is_joined(self):
+        html = (
+            '<a href="/items/1-x" aria-labelledby="a b">'
+            '<span id="a" hidden="">Egy könyv,</span>'
+            '<span id="b" hidden="">állapot: Kiváló, 1000.00 Ft, 1150.00 Ft</span></a>'
+        )
+        [anchor] = vinted._item_anchors(html)
+        assert vinted._card_label(anchor) == ("Egy könyv, állapot: Kiváló, 1000.00 Ft, 1150.00 Ft")
+
+    def test_unresolvable_label_is_not_a_card(self):
+        # aria-labelledby naming an element that isn't inside the anchor.
+        assert vinted.count_item_cards(self.labelled_html("Kiváló", refs="nope")) == 0
 
     def test_extract_seller_feedback_escaped_rsc(self):
         # The real item page carries these in escaped RSC JSON.
@@ -685,6 +748,30 @@ class TestVintedSession:
         asyncio.run(s.prepare())
         assert session.get_calls == [vinted.BASE_URL]
         assert s._has_valid_token()
+
+    def test_refused_homepage_is_logged(self, caplog):
+        # From 2026-11-30 Vinted redirected the outdated Firefox 91 User-Agent to
+        # /recommended_browsers (406); a refused prime left only a debug line.
+        refused = _FakeResponse(
+            "Time to upgrade your browser!",
+            status=406,
+            url="https://www.vinted.hu/recommended_browsers",
+        )
+        s, session = self._scraper({vinted.BASE_URL: refused}, token_exp=time.time() - 3600)
+        with caplog.at_level("WARNING"):
+            asyncio.run(s.prepare())
+        assert session.get_calls == [vinted.BASE_URL]
+        assert not s._has_valid_token()
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        assert len(warnings) == 1
+        assert "406" in warnings[0] and "/recommended_browsers" in warnings[0]
+
+    def test_successful_prime_logs_no_warning(self, caplog):
+        s, session = self._scraper({}, token_exp=time.time() - 3600)
+        with caplog.at_level("WARNING"):
+            asyncio.run(s.prepare())
+        assert session.get_calls == [vinted.BASE_URL]
+        assert not [r for r in caplog.records if r.levelname == "WARNING"]
 
     def test_undecodable_token_counts_as_valid(self):
         s, session = self._scraper({})

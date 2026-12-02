@@ -10,10 +10,11 @@ Next.js App Router frontend, which shaped every design choice here:
   see prepare()).
 - The listing data is NOT in a clean JSON blob (there is no __NEXT_DATA__, and
   the RSC __next_f stream carries no parseable item objects). Every field we
-  need is in the item anchor's `title` attribute, comma-structured:
-      "{title}[, Márka: X], Állapot: {condition}[, Méret: Y], {price} Ft, {total} Ft"
+  need is in the item card's label, comma-structured:
+      "{title}[, márka: X], állapot: {condition}[, méret: Y], {price} Ft, {total} Ft"
   The last two "... Ft" values are the item price and the buyer-protection
-  total; the numeric item id is in the href (/items/{id}-slug).
+  total; the numeric item id is in the href (/items/{id}-slug). Where the label
+  lives changed on 2026-11-26 (see _card_label).
 - A catalog page is ~7 MB. On the 350 MB Pi we must NOT build a full
   BeautifulSoup tree of it, so we parse only the <a> tags via SoupStrainer.
 
@@ -100,13 +101,14 @@ _MIN_REPRIME_INTERVAL_SECONDS = 60
 # Parse only <a> tags out of the ~7 MB page - never the whole DOM tree.
 _ONLY_ANCHORS = SoupStrainer("a")
 
-_STATUS_MARKER = "Állapot: "
+# "Állapot: " until 2026-11-26, "állapot: " since (likewise "Márka:"/"márka:").
+_STATUS_RE = re.compile(r"állapot: ", re.IGNORECASE)
 # Integer part of an amount that ends in ".dd"/",dd" right before "Ft"
 # (Vinted renders e.g. "8000.00 Ft"); thousands may be space/nbsp separated (\s covers both).
 _PRICE_DEC_RE = re.compile(r"(\d[\d\s]*)[.,]\d{2}\s*Ft")
 # Fallback for a hypothetical no-decimals format.
 _PRICE_INT_RE = re.compile(r"(\d[\d\s]*)\s*Ft")
-_BRAND_TAIL_RE = re.compile(r",\s*Márka:.*$")
+_BRAND_TAIL_RE = re.compile(r",\s*márka:.*$", re.IGNORECASE)
 # Seller feedback from an item detail page. The fields live in the escaped RSC
 # JSON (e.g. `\"feedback_reputation\":0.98`); the backslash is optional so a
 # plain-JSON form matches too.
@@ -147,8 +149,8 @@ def seller_is_trusted(reputation, count) -> bool:
     )
 
 
-def extract_condition_token(title_attr: str) -> Optional[str]:
-    """The condition value out of an item's `title` attribute.
+def extract_condition_token(label: str) -> Optional[str]:
+    """The condition value out of an item card's label (see _card_label).
 
     Returns the exact CONDITION_LADDER value when it recognises one (matching by
     full string, NOT by comma-splitting - two ladder values contain a comma
@@ -156,25 +158,44 @@ def extract_condition_token(title_attr: str) -> Optional[str]:
     comma) when it's something unrecognised, so the health check can report it.
     None if there's no condition marker at all.
     """
-    idx = title_attr.find(_STATUS_MARKER)
-    if idx == -1:
+    marker = _STATUS_RE.search(label)
+    if not marker:
         return None
-    rest = title_attr[idx + len(_STATUS_MARKER) :]
+    rest = label[marker.end() :]
     for cond in CONDITION_LADDER:
         if rest.startswith(cond) and rest[len(cond) : len(cond) + 1] in ("", ","):
             return cond
     return rest.split(",")[0].strip() or None
 
 
+def _card_label(anchor) -> str:
+    """The comma-structured description of an item card's anchor, "" if none.
+
+    Until 2026-11-26 it was the anchor's own `title` attribute. Since then the
+    anchor has no title; its accessible name is a hidden element inside it,
+    which its aria-labelledby names (a space-separated id list, per the spec):
+        <a href="/items/..." aria-labelledby="ID"><span id="ID" hidden="">...</span>
+    Both stay supported, so markup served either way parses."""
+    title = anchor.get("title")
+    if title:
+        return title
+    parts = []
+    for label_id in (anchor.get("aria-labelledby") or "").split():
+        element = anchor.find(id=label_id)
+        if element is not None:
+            parts.append(element.get_text())
+    return " ".join(parts)
+
+
 def _item_anchors(html: str):
     """Every item-card anchor on the page: an <a> that links to /items/ and
-    carries the structured `title` attribute (which is what holds the data)."""
+    carries the structured label (which is what holds the data)."""
     soup = BeautifulSoup(html, "html.parser", parse_only=_ONLY_ANCHORS)
-    return soup.find_all(
-        "a",
-        href=lambda h: h and "/items/" in h,
-        title=lambda t: t and _STATUS_MARKER in t,
-    )
+    return [
+        a
+        for a in soup.find_all("a", href=lambda h: h and "/items/" in h)
+        if _STATUS_RE.search(_card_label(a))
+    ]
 
 
 def count_item_cards(html: str) -> int:
@@ -190,7 +211,7 @@ def unknown_conditions(html: str) -> Optional[str]:
     us to update CONDITION_LADDER / ACCEPTED_CONDITIONS."""
     unknown = set()
     for a in _item_anchors(html):
-        token = extract_condition_token(a.get("title", ""))
+        token = extract_condition_token(_card_label(a))
         if token and token not in CONDITION_LADDER:
             unknown.add(token)
     if unknown:
@@ -280,13 +301,22 @@ class VintedScraper(BaseScraper):
                     BASE_URL, timeout=aiohttp.ClientTimeout(total=30), headers=self._nav_headers()
                 ) as response:
                     await response.read()
+                    # A refused homepage leaves the jar without a token, so say
+                    # why here - otherwise only the symptom shows (0 cards, or the
+                    # catalog's own error). E.g. 406 at /recommended_browsers =
+                    # the User-Agent is too old (monitor.USER_AGENT, 2026-11-30).
+                    if response.status >= 400:
+                        self.logger.warning(
+                            f"Vinted munkamenet-indítás sikertelen: {response.status} "
+                            f"({response.url})"
+                        )
             except Exception as e:
                 self.logger.debug(f"Vinted cookie-priming sikertelen: {e}")
             self._primed_at = time.monotonic()
             return True
 
     def process_ad_item(self, item, search_config: SearchConfig) -> Optional[Advertisement]:
-        """`item` is a single item-card <a> element (bs4 Tag) with href + title."""
+        """`item` is a single item-card <a> element (bs4 Tag) with href + label."""
         try:
             href = item.get("href")
             if not href or "/items/" not in href:
@@ -296,20 +326,20 @@ class VintedScraper(BaseScraper):
                 return None
             ad_id = id_match.group(1)
 
-            title_attr = item.get("title") or ""
-            marker_idx = title_attr.find(_STATUS_MARKER)
-            if marker_idx == -1:
+            label = _card_label(item)
+            marker = _STATUS_RE.search(label)
+            if not marker:
                 return None
 
             # Condition gate (hardcoded, like Moly's 5 stars). Unknown tokens are
             # not in ACCEPTED_CONDITIONS, so they fail safe (rejected).
-            condition = extract_condition_token(title_attr)
+            condition = extract_condition_token(label)
             if condition not in ACCEPTED_CONDITIONS:
                 return None
 
             # Book title: everything before the condition marker, minus a
             # trailing brand segment (clothing has ", Márka: X"; books rarely do).
-            title = title_attr[:marker_idx].rstrip(", ")
+            title = label[: marker.start()].rstrip(", ")
             title = _BRAND_TAIL_RE.sub("", title).strip()
             if not title:
                 return None
@@ -320,8 +350,8 @@ class VintedScraper(BaseScraper):
                 return None
 
             # Price = the buyer-protection TOTAL (the user's decision), which is
-            # the last "... Ft" value in the title attribute.
-            prices = self._prices_from_title(title_attr)
+            # the last "... Ft" value in the label.
+            prices = self._prices_from_label(label)
             if not prices:
                 return None
             total_price = prices[-1]
@@ -340,8 +370,8 @@ class VintedScraper(BaseScraper):
             self.logger.debug(f"Hiba Vinted hirdetés feldolgozásakor: {e}")
             return None
 
-    def _prices_from_title(self, title_attr: str) -> List[int]:
-        matches = _PRICE_DEC_RE.findall(title_attr) or _PRICE_INT_RE.findall(title_attr)
+    def _prices_from_label(self, label: str) -> List[int]:
+        matches = _PRICE_DEC_RE.findall(label) or _PRICE_INT_RE.findall(label)
         prices = [self.parse_price(m) for m in matches]
         return [p for p in prices if p > 0]
 
