@@ -98,6 +98,9 @@ _TOKEN_REFRESH_MARGIN_SECONDS = 3600
 # a token that fresh can't be the problem, and it stops several concurrent
 # searches from each wiping the jar in turn.
 _MIN_REPRIME_INTERVAL_SECONDS = 60
+# What a search without results shows instead of the item grid ("Nem találtunk
+# termékeket"). A page served to a bad session has neither this nor any cards.
+_NO_RESULTS_MARKER = 'data-testid="search-empty-state"'
 
 # Parse only <a> tags out of the ~7 MB page - never the whole DOM tree.
 _ONLY_ANCHORS = SoupStrainer("a")
@@ -408,13 +411,12 @@ class VintedScraper(BaseScraper):
             html = await self._get_html(url, referer=BASE_URL)
             anchors = _item_anchors(html)
 
-            # No cards at all means a bad session, never a real result (even a
-            # nonsense search returns the site's loose grid) - re-prime from a
-            # clean jar once and retry before giving up.
-            if not anchors and await self._prime(force=True):
+            # No cards, and the page doesn't say there are no results either: a bad
+            # session. Re-prime from a clean jar once and retry before giving up.
+            if not anchors and _NO_RESULTS_MARKER not in html and await self._prime(force=True):
                 html = await self._get_html(url, referer=BASE_URL)
                 anchors = _item_anchors(html)
-            if not anchors:
+            if not anchors and _NO_RESULTS_MARKER not in html:
                 self.logger.warning("Vinted: a találati oldal 0 hirdetéskártyát adott.")
 
             # Cheap filters first (title/terms/price/condition), off the catalog

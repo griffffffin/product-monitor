@@ -806,6 +806,35 @@ class TestVintedSession:
         assert session.get_calls.count(vinted.BASE_URL) == 1
         assert session.get_calls.count(self.CATALOG) == 2
 
+    NO_RESULTS = '<div class="x" data-testid="search-empty-state">Nem találtunk termékeket</div>'
+
+    def test_a_search_without_results_is_not_a_bad_session(self, caplog):
+        s, session = self._scraper({self.CATALOG: self.NO_RESULTS})
+        with caplog.at_level("WARNING"):
+            assert asyncio.run(s.fetch_advertisements(self._cfg())) == []
+        assert session.get_calls == [self.CATALOG]  # no re-prime, no second download
+        assert session.cookie_jar.cleared == 0
+        assert caplog.records == []
+
+    def test_no_results_after_a_reprime(self, caplog):
+        pages = {self.CATALOG: self._cards_if_fresh(self.NO_RESULTS)}
+        s, session = self._scraper(pages)
+        session.cookie_jar.cookies = [
+            _cookie("access_token_web", "opaque"),
+            _cookie("refresh_token_web"),
+        ]
+        with caplog.at_level("WARNING"):
+            assert asyncio.run(s.fetch_advertisements(self._cfg())) == []
+        assert session.get_calls == [self.CATALOG, vinted.BASE_URL, self.CATALOG]
+        assert caplog.records == []
+
+    def test_a_page_with_neither_cards_nor_no_results_is_logged(self, caplog):
+        s, session = self._scraper({self.CATALOG: "<html>loading</html>"})
+        with caplog.at_level("WARNING"):
+            assert asyncio.run(s.fetch_advertisements(self._cfg())) == []
+        assert session.get_calls == [self.CATALOG, vinted.BASE_URL, self.CATALOG]
+        assert "0 hirdetéskártyát" in caplog.text
+
     def test_forced_reprime_not_repeated_right_after_one(self):
         # Two searches that both get 0 cards: only the first wipes + re-primes
         # (and retries); the second, seconds later, doesn't thrash the jar.
