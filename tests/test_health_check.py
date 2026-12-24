@@ -107,7 +107,7 @@ class FakeNotifier:
     def __init__(self):
         self.sent = []
 
-    async def send_notification(self, subject, body):
+    async def send_notification(self, subject, body, html=None):
         self.sent.append((subject, body))
         return True
 

@@ -72,7 +72,7 @@ class FakeNotifier:
         self.delay = delay
         self.hang = hang
 
-    async def send_notification(self, subject, body):
+    async def send_notification(self, subject, body, html=None):
         if self.hang:
             await asyncio.Event().wait()
         await asyncio.sleep(self.delay)

@@ -9,7 +9,7 @@ import sys
 import time
 from collections import defaultdict
 from datetime import date, datetime, timedelta
-from typing import Dict, List, Optional, Set
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 import aiofiles
 import aiohttp
@@ -18,7 +18,7 @@ from . import health_check
 from .config import LOG_FILE, is_service_mode
 from .deals import AsusPromoWatcher, DealState, XiaomiPlanetWatcher
 from .description import DescriptionFilter
-from .email_notifier import EmailNotifier
+from .email_notifier import EmailNotifier, bold_terms, link_html
 from .models import Advertisement, MonitorConfig
 from .scrapers import (
     BaseScraper,
@@ -316,6 +316,8 @@ class MultiMarketplaceMonitor:
                         ads = await self.description_filter.apply(
                             scraper, search_config, ads, self.seen_ads
                         )
+                    for ad in ads:
+                        ad.matched_terms = tuple(search_config.search_terms)
                     return ads
                 except Exception as e:
                     logging.error(f"Hiba {search_config.site} ellenőrzésekor: {e}")
@@ -332,21 +334,23 @@ class MultiMarketplaceMonitor:
         """The searches' results -> seen, saved, emailed. See check_new_advertisements."""
         new_ads: List[Advertisement] = []
         # Several searches can find the same listing, but it's emailed once: with
-        # the "check the description" note if any of them had a doubt about it.
-        notes = {
-            ad.id: ad.note
-            for result in results
-            if not isinstance(result, BaseException)
-            for ad in result
-            if ad.note
-        }
+        # the "check the description" note if any of them had a doubt about it,
+        # and with the terms of all of them in bold.
+        notes: Dict[str, str] = {}
+        terms: Dict[str, Tuple[str, ...]] = {}
+        for result in results:
+            if not isinstance(result, BaseException):
+                for ad in result:
+                    notes[ad.id] = notes.get(ad.id) or ad.note
+                    terms[ad.id] = terms.get(ad.id, ()) + ad.matched_terms
         for result in results:
             if isinstance(result, BaseException):
                 logging.error(f"Hiba a keresés során: {result}")
                 continue
 
             for ad in result:
-                ad.note = notes.get(ad.id, "")
+                ad.note = notes[ad.id]
+                ad.matched_terms = terms[ad.id]
 
             if result:
                 site_new_ads = self._process_advertisements(result)
@@ -434,12 +438,29 @@ class MultiMarketplaceMonitor:
     @staticmethod
     def build_notification(ads: List[Advertisement]) -> tuple[str, str]:
         """Build the email subject and body (doesn't send anything, pure text generation)"""
+        body = MultiMarketplaceMonitor._notification_body(ads, lambda ad: ad.title, lambda url: url)
+        return f"Hirdetések: {len(ads)} db", body
+
+    @staticmethod
+    def build_notification_html(ads: List[Advertisement]) -> str:
+        """The same body as HTML: the search terms bold in the titles. Titles and
+        links come from the sites, so they are escaped."""
+        body = MultiMarketplaceMonitor._notification_body(
+            ads, lambda ad: bold_terms(ad.title, ad.matched_terms), link_html
+        )
+        body = body.replace("  ", "&nbsp;&nbsp;").replace("\n", "<br>\n")
+        return f"<html><body>\n{body}</body></html>\n"
+
+    @staticmethod
+    def _notification_body(
+        ads: List[Advertisement],
+        title: Callable[[Advertisement], str],
+        link: Callable[[str], str],
+    ) -> str:
         # Group by site
         ads_by_site = defaultdict(list)
         for ad in ads:
             ads_by_site[ad.site].append(ad)
-
-        subject = f"Hirdetések: {len(ads)} db"
 
         # StringBuilder pattern
         body_parts = ["-" * 148, "\n\n"]
@@ -453,14 +474,14 @@ class MultiMarketplaceMonitor:
                 price = f"{ad.price:_} Ft".replace("_", " ")
                 if ad.old_price is not None:
                     price += f" (olcsóbb lett, eddig {ad.old_price:_} Ft)".replace("_", " ")
-                body_parts.extend([f"{i}. {ad.title}\n", f"   Ár: {price}\n"])
+                body_parts.extend([f"{i}. {title(ad)}\n", f"   Ár: {price}\n"])
                 if ad.note:
                     body_parts.append(f"   {ad.note}\n")
-                body_parts.append(f"   Link: {ad.url}\n\n")
+                body_parts.append(f"   Link: {link(ad.url)}\n\n")
 
             body_parts.extend(["-" * 148, "\n\n"])
 
-        return subject, "".join(body_parts)
+        return "".join(body_parts)
 
     def send_notification(self, ads: List[Advertisement]):
         """Email notification"""
@@ -470,11 +491,11 @@ class MultiMarketplaceMonitor:
         subject, body = self.build_notification(ads)
 
         # Async email send (tracked, so a shutdown waits for it)
-        self._send_email(subject, body)
+        self._send_email(subject, body, self.build_notification_html(ads))
         logging.info(f"Email küldés {len(ads)} hirdetésről.")
 
-    def _send_email(self, subject: str, body: str) -> None:
-        task = asyncio.create_task(self.email_notifier.send_notification(subject, body))
+    def _send_email(self, subject: str, body: str, html: Optional[str] = None) -> None:
+        task = asyncio.create_task(self.email_notifier.send_notification(subject, body, html))
         self._email_tasks.add(task)
         task.add_done_callback(self._email_tasks.discard)
 

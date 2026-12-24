@@ -436,8 +436,9 @@ class FakeNotifier:
     def __init__(self):
         self.sent = []
 
-    async def send_notification(self, subject, body):
+    async def send_notification(self, subject, body, html=None):
         self.sent.append((subject, body))
+        self.html = html
 
 
 def make_monitor(tmp_path, scraper, *searches):
@@ -499,6 +500,15 @@ class TestWholeCycle:
         (body,) = cycle(make_monitor(tmp_path, scraper, *searches))
         assert body.count("Kék póló") == 1
         assert body.count(description.NOTE_UNCLEAR) == 1
+
+    def test_the_terms_of_every_search_that_found_it_are_bold(self, tmp_path):
+        scraper = FakeScraper({"Fake_1": "M-es"}, [make_ad("1", title="Szép kék póló, új")])
+        turned_down = {"search_terms": ["szép"], "description": ["L-es"]}
+        searches = [{"search_terms": ["kék"]}, {"search_terms": ["póló"]}, turned_down]
+        m = make_monitor(tmp_path, scraper, *searches)
+        (body,) = cycle(m)
+        assert "1. Szép kék póló, új\n" in body
+        assert "1. Szép <b>kék</b> <b>póló</b>, új<br>" in m.email_notifier.html
 
     def test_every_price_drop_is_emailed(self, tmp_path):
         scraper = FakeScraper({}, [make_ad("1", price=3000)])

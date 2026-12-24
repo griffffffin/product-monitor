@@ -2,7 +2,7 @@ import hashlib
 import json
 import logging
 from dataclasses import asdict, dataclass, field
-from typing import Dict, List, Optional, Any
+from typing import Any, Dict, List, Optional, Tuple
 
 from .config import EMAIL_CONFIG, ConfigError
 from .description import parse_filters
@@ -59,10 +59,12 @@ class Advertisement:
     first_seen: str = ""
     last_seen: str = ""
     # The rest only lives for the current cycle and is never saved (to_saved):
-    # the price before a drop, a remark for the email, and the description, when
-    # the scraper had it at hand anyway.
+    # the price before a drop, a remark for the email, the terms of the searches
+    # that found it (bold in the email), and the description, when the scraper
+    # had it at hand anyway.
     old_price: Optional[int] = None
     note: str = ""
+    matched_terms: Tuple[str, ...] = ()
     description: Optional[str] = None
 
     def __hash__(self):
@@ -73,7 +75,7 @@ class Advertisement:
         that doesn't know a key fails to load the whole file, i.e. forgets every
         listing and emails them all again."""
         saved = asdict(self)
-        for key in ("old_price", "note", "description"):
+        for key in ("old_price", "note", "matched_terms", "description"):
             del saved[key]
         return saved
 

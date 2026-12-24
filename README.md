@@ -16,7 +16,7 @@ I wanted to know the moment a specific used Xbox Series S, a particular laptop c
 - Filters by a per-search price ceiling and, optionally, search terms, a lower price bound (`min_price`), and exclusion terms (`exclude_terms`) that drop unwanted false matches
 - Optionally looks into the listing's **description** too (`description` / `exclude_description`, see [Description filters](#description-filters))
 - Emails every **new** listing, and every already reported one that got **cheaper** (and still fits the search), with the old and the new price
-- Sends a single, grouped-by-site email per check cycle (every 3 hours by default) via Gmail SMTP
+- Sends a single, grouped-by-site email per check cycle (every 3 hours by default) via Gmail SMTP, with the search terms in **bold** in the titles (HTML, with a plain-text version alongside)
 - Persists seen listings to a JSON file in its state directory: batch-written, atomically replaced. A missing or unwritable state directory stops it at startup (exit code 78) — there is deliberately no fallback location, which would quietly lose the seen-listings history and re-email everything
 - Checks its own scrapers once a day against the live sites (see [Self-check](#self-check-catching-a-silent-break)) and emails **only** when one is actually broken
 - Optionally watches two new-retail deal sources on their own schedules — see [Deal watchers](#deal-watchers)
@@ -209,7 +209,7 @@ The email itself is grouped by site. The real emails are in Hungarian (the owner
 python3 -m pytest tests/ -v
 ```
 
-440 unit tests, no network calls or real email sends — price parsing, text normalization/matching, one dedicated fixture-based parsing test per site (all 5, plus Vinted's condition-vocabulary, seller-gate/cache, and session-token handling), the description filters (comparison, decision table, config errors, when a page is and isn't loaded), dedup/cleanup/save-load round-tripping, price drops, email body formatting, the daily self-check's failure/no-failure logic, retry, consecutive-failure gate, and once-a-day scheduling, and the deal watchers (price-box/promotion parsing against fixtures mirroring the live markup, the alert rules, carrier-article selection, first-run summary, promotion change tracking, state persistence across a restart), the startup gates (state directory, mail credential parsing, `--check` and exit code 78, no import-time side effects), the pinned-versions check (it has to fail on every kind of drift), the optional memory check (it may fail, but never take a cycle down with it), the IPv4-only HTTP session and its User-Agent, and stopping on `SIGTERM` within seconds in the middle of a cycle.
+466 unit tests, no network calls or real email sends — price parsing, text normalization/matching, one dedicated fixture-based parsing test per site (all 5, plus Vinted's condition-vocabulary, seller-gate/cache, and session-token handling), the description filters (comparison, decision table, config errors, when a page is and isn't loaded), dedup/cleanup/save-load round-tripping, price drops, email body formatting, the daily self-check's failure/no-failure logic, retry, consecutive-failure gate, and once-a-day scheduling, and the deal watchers (price-box/promotion parsing against fixtures mirroring the live markup, the alert rules, carrier-article selection, first-run summary, promotion change tracking, state persistence across a restart), the startup gates (state directory, mail credential parsing, `--check` and exit code 78, no import-time side effects), the pinned-versions check (it has to fail on every kind of drift), the optional memory check (it may fail, but never take a cycle down with it), the IPv4-only HTTP session and its User-Agent, and stopping on `SIGTERM` within seconds in the middle of a cycle.
 
 ### Self-check: catching a silent break
 
@@ -301,7 +301,7 @@ product_monitor/
 ├── monitor.py              — MultiMarketplaceMonitor: loads config, runs all configured searches concurrently (bounded by a semaphore), dedupes against the seen-ads JSON file, sends one grouped notification email, cleans up old entries, runs the daily self-check, sleeps until the next cycle; also runs the deal watchers (XiaomiPlanet as a separate asyncio task)
 └── main.py                  — entry point (`product_monitor.main:main`, also exposed as the `product-monitor` console script if installed): runs the startup gates (`preflight()`, also all that `--check` does), then the monitor
 
-tests/                    — 440 unit tests, no network calls (see Tests above)
+tests/                    — 466 unit tests, no network calls (see Tests above)
 scripts/                  — live_smoke_check.py, the manual/CI entry point to health_check.py;
                             check_pinned_deps.py, installed versions vs. the pins (run on the Pi)
 ```
