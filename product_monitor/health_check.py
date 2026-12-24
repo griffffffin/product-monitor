@@ -30,10 +30,10 @@ import asyncio
 import json
 from typing import Any, Callable, Dict, List, Set
 
-import aiohttp
 from bs4 import BeautifulSoup
 
 from .deals import asuspromo, xiaomiplanet
+from .description import UNSUPPORTED_SITES
 from .models import SearchConfig
 from .scrapers.vinted import count_item_cards as vinted_card_counter
 from .scrapers.vinted import unknown_conditions as vinted_unknown_conditions
@@ -157,9 +157,7 @@ async def _check_site_once(monitor: Any, check: Dict[str, Any]) -> Dict[str, Any
             if hasattr(scraper, "build_search_url")
             else search_config.url
         )
-        async with monitor.session.get(url, timeout=aiohttp.ClientTimeout(total=30)) as response:
-            response.raise_for_status()
-            html = await response.text(encoding="utf-8")
+        html = await scraper.get_search_page(url)
         raw_count = check["raw_counter"](html)
         extra = check.get("extra")
         if extra:
@@ -178,7 +176,26 @@ async def _check_site_once(monitor: Any, check: Dict[str, Any]) -> Dict[str, Any
             "error": f"fetch_advertisements: {_format_error(e)}",
         }
 
+    if matched and _uses_descriptions(monitor, site):
+        # One listing's description must still be readable. If it isn't, every
+        # search with a description filter goes quiet: its listings are only put
+        # off to the next cycle, forever.
+        try:
+            if matched[0].description is None:
+                await scraper.fetch_description(matched[0])
+        except Exception as e:
+            return {"site": site, "raw": raw_count, "error": f"leírás: {_format_error(e)}"}
+
     return {"site": site, "raw": raw_count, "matched": len(matched)}
+
+
+def _uses_descriptions(monitor: Any, site: str) -> bool:
+    """Whether the config has a description filter for this site. A config
+    without searches (the smoke-check script's) checks every site that can."""
+    searches = getattr(getattr(monitor, "config", None), "searches", None)
+    if searches is None:
+        return site not in UNSUPPORTED_SITES
+    return any(s.site == site and s.filters_description for s in searches)
 
 
 async def check_site(monitor: Any, check: Dict[str, Any]) -> Dict[str, Any]:

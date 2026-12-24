@@ -1,7 +1,6 @@
 from typing import List, Optional
 from urllib.parse import urljoin
 
-import aiohttp
 from bs4 import BeautifulSoup
 
 from ..models import Advertisement, SearchConfig
@@ -9,6 +8,10 @@ from .base import BaseScraper
 
 
 class MolyScraper(BaseScraper):
+    # No fetch_description(): robots.txt disallows the pages of the copies, so the
+    # description filters are refused for Moly (description.UNSUPPORTED_SITES).
+    crawl_delay = 1.0  # robots.txt: "Crawl-delay: 1" (checked 2026-12-24)
+
     def process_ad_item(self, item, search_config: SearchConfig) -> Optional[Advertisement]:
         try:
             item_id = item.get("id")
@@ -60,11 +63,7 @@ class MolyScraper(BaseScraper):
                 self.logger.error("Moly.hu esetén URL megadása kötelező!")
                 return []
 
-            async with self.session.get(
-                search_config.url, timeout=aiohttp.ClientTimeout(total=30)
-            ) as response:
-                response.raise_for_status()
-                html = await response.text(encoding="utf-8")
+            html = await self.get_search_page(search_config.url)
 
             soup = BeautifulSoup(html, "html.parser")
             copy_items = soup.find_all("div", class_="copy")

@@ -1,10 +1,11 @@
 import hashlib
 import json
 import logging
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Dict, List, Optional, Any
 
 from .config import EMAIL_CONFIG, ConfigError
+from .description import parse_filters
 
 
 @dataclass
@@ -20,21 +21,29 @@ class SearchConfig:
     # Optional exclusion terms: a listing whose title contains any of these
     # (substring, same normalization as search_terms) is dropped. Empty = never excludes.
     exclude_terms: List[str] = field(default_factory=list)
+    # Optional filters on the title AND the description (see description.py):
+    # one term from every group / terms that speak against the listing.
+    description: List[List[str]] = field(default_factory=list)
+    exclude_description: List[str] = field(default_factory=list)
     _search_id: Optional[str] = None
 
     def get_search_id(self) -> str:
         """Generate a unique identifier for the search (cached)
 
         Deliberately keyed only on site/url/terms/max_price, NOT on the newer
-        min_price/exclude_terms fields: the search_id groups already-seen ads in
-        seen-products.json, so changing what it hashes would orphan existing
-        entries and re-notify everything. min_price/exclude_terms only tighten
-        which listings pass the filter, so a stable id is the safe choice.
+        min_price/exclude_terms/description fields: the search_id groups
+        already-seen ads in seen-products.json, so changing what it hashes would
+        orphan existing entries and re-notify everything. The newer fields only
+        tighten which listings pass the filter, so a stable id is the safe choice.
         """
         if self._search_id is None:
             search_str = f"{self.site}_{self.url if self.site == 'Moly' else '+'.join(self.search_terms)}_{self.max_price}"
             self._search_id = hashlib.md5(search_str.encode()).hexdigest()[:8]
         return self._search_id
+
+    @property
+    def filters_description(self) -> bool:
+        return bool(self.description or self.exclude_description)
 
 
 @dataclass
@@ -49,9 +58,24 @@ class Advertisement:
     search_id: str = ""
     first_seen: str = ""
     last_seen: str = ""
+    # The rest only lives for the current cycle and is never saved (to_saved):
+    # the price before a drop, a remark for the email, and the description, when
+    # the scraper had it at hand anyway.
+    old_price: Optional[int] = None
+    note: str = ""
+    description: Optional[str] = None
 
     def __hash__(self):
         return hash(self.id)
+
+    def to_saved(self) -> Dict[str, Any]:
+        """The seen-products.json entry. Keep its keys as they are: a version
+        that doesn't know a key fails to load the whole file, i.e. forgets every
+        listing and emails them all again."""
+        saved = asdict(self)
+        for key in ("old_price", "note", "description"):
+            del saved[key]
+        return saved
 
 
 @dataclass
@@ -170,6 +194,8 @@ class MonitorConfig:
             raise ConfigError(f"a beállítás-fájl nem érvényes JSON: {path} ({e})") from None
         try:
             return cls.from_dict(data)
+        except ConfigError as e:
+            raise ConfigError(f"a beállítás-fájl hibás: {path} ({e})") from None
         except (KeyError, TypeError, ValueError, AttributeError) as e:
             raise ConfigError(
                 f"a beállítás-fájl szerkezete hibás: {path} ({type(e).__name__}: {e})"
@@ -177,19 +203,24 @@ class MonitorConfig:
 
     @classmethod
     def from_dict(cls, data: dict):
-        searches = [
-            SearchConfig(
-                **{
-                    "site": s["site"],
-                    "search_terms": s.get("search_terms", []),
-                    "max_price": s["max_price"],
-                    "url": s.get("url"),
-                    "min_price": s.get("min_price"),
-                    "exclude_terms": s.get("exclude_terms", []),
-                }
+        searches = []
+        for number, s in enumerate(data["searches"], 1):
+            try:
+                description, exclude_description = parse_filters(s)
+            except ConfigError as e:
+                raise ConfigError(f"{number}. keresés: {e}") from None
+            searches.append(
+                SearchConfig(
+                    site=s["site"],
+                    search_terms=s.get("search_terms", []),
+                    max_price=s["max_price"],
+                    url=s.get("url"),
+                    min_price=s.get("min_price"),
+                    exclude_terms=s.get("exclude_terms", []),
+                    description=description,
+                    exclude_description=exclude_description,
+                )
             )
-            for s in data["searches"]
-        ]
 
         return cls(
             searches=searches,

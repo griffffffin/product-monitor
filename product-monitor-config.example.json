@@ -15,8 +15,10 @@
     },
     {
       "site": "Jofogas",
-      "search_terms": ["example", "product"],
-      "max_price": 15000
+      "search_terms": ["póló"],
+      "max_price": 5000,
+      "description": [["kék"], ["L-es", "méret: L"]],
+      "exclude_description": ["foltos"]
     },
     {
       "site": "Moly",

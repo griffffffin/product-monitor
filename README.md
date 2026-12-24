@@ -14,7 +14,8 @@ I wanted to know the moment a specific used Xbox Series S, a particular laptop c
 
 - Scrapes 5 independent Hungarian marketplace sites — HardverApro, Vatera, Jófogás, Moly (a books-specific marketplace), and Vinted (a pan-European C2C marketplace; used here for books only) — each with its own page structure behind one common interface
 - Filters by a per-search price ceiling and, optionally, search terms, a lower price bound (`min_price`), and exclusion terms (`exclude_terms`) that drop unwanted false matches
-- Detects both **new** listings and **price changes** on listings it's already seen
+- Optionally looks into the listing's **description** too (`description` / `exclude_description`, see [Description filters](#description-filters))
+- Emails every **new** listing, and every already reported one that got **cheaper** (and still fits the search), with the old and the new price
 - Sends a single, grouped-by-site email per check cycle (every 3 hours by default) via Gmail SMTP
 - Persists seen listings to a JSON file in its state directory: batch-written, atomically replaced. A missing or unwritable state directory stops it at startup (exit code 78) — there is deliberately no fallback location, which would quietly lose the seen-listings history and re-email everything
 - Checks its own scrapers once a day against the live sites (see [Self-check](#self-check-catching-a-silent-break)) and emails **only** when one is actually broken
@@ -73,13 +74,48 @@ Each entry in `searches` supports these fields:
 | `max_price` | yes | upper price bound, in Ft |
 | `min_price` | no | lower price bound, in Ft — useful when a cheap unrelated item substring-matches the term (e.g. searching `"n305"` also hits a cheap `"N3050"` Celeron) |
 | `exclude_terms` | no | drop any listing whose title contains one of these (substring, same normalization as `search_terms`) — e.g. `["hz"]` to keep a `"155h"` CPU search from matching a `"155Hz"` monitor |
+| `description` | no | terms looked up in the title **and** the description. A plain list: one of them is enough; a list of lists: one from every group. See [Description filters](#description-filters) |
+| `exclude_description` | no | terms in the title or the description that speak against the listing |
 | `url` | no** | override the generated search URL |
 
 \* Moly needs `url`, not `search_terms`. \*\* Moly requires `url`; the others generate one from `search_terms`/`max_price` if omitted.
 
 Vinted uses `search_terms` like the other keyword sites, but with three hardcoded (not configurable — see the limitations above) behaviours: it only accepts listings in the top three condition tiers, it only accepts sellers with a ≥4.5-star rating over ≥5 reviews, and the price it filters/reports is the buyer-protection total, not the listing price.
 
-`min_price` and `exclude_terms` are both optional and default to "no lower bound" / "exclude nothing". They only tighten which listings pass the filter, so adding them to an existing search doesn't re-notify or lose already-seen listings.
+`min_price`, `exclude_terms` and the two description filters are optional and default to "no lower bound" / "exclude nothing" / "don't look". They only tighten which listings pass the filter, so adding them to an existing search doesn't re-notify or lose already-seen listings.
+
+The requests to HardverApro and Moly go out one at a time, at least a second apart, as their robots.txt asks (`Crawl-delay: 1`); Vatera gets the same pace.
+
+#### Description filters
+
+```json
+{
+  "site": "Jofogas",
+  "search_terms": ["póló"],
+  "max_price": 5000,
+  "description": [["kék"], ["L-es", "méret: L"]],
+  "exclude_description": ["foltos"]
+}
+```
+
+A blue ("kék") T-shirt in size L, not a stained ("foltos") one. What happens to a listing whose title and price fit:
+
+| `description` | `exclude_description` | emailed? |
+| --- | --- | --- |
+| satisfied | not given | yes |
+| not satisfied | not given | no |
+| not given | none of its terms occurs | yes |
+| not given | a term occurs | no |
+| satisfied | none of its terms occurs | yes |
+| not satisfied | a term occurs | no |
+| not satisfied | none of its terms occurs | yes, with a "check the description" note: the listing doesn't say |
+| satisfied | a term occurs | yes, with the same note: probably several items in one listing |
+
+- **Comparison**: a substring search like `search_terms`, so `"L-es"` also finds "XL-es" and `"kék"` also finds "sötétkék" (and, since accents don't count, "termékek": short terms are loose). Case and accents don't matter, `"15 bar"` = "15bar", `"L-es"` = "L es". Punctuation separates: a comma, a slash, a line break or a dash with a space next to it. "X20, 15 bar" does not contain `"x20 15bar"`; "X20 (15 bar)" does.
+- **Attributes count as description**: what the site shows as the listing's size, colour, brand or condition is searched as `Méret: L`-style lines.
+- **Page loads**: Jófogás sends the whole description with the result list. On HardverApro, Vatera and Vinted it's on the listing's own page, which is loaded only if the title and the price fit, and not again for a week unless the title or the price changes (kept in memory, so a restart reads them once more). If a page can't be read, the listing isn't dropped: it stays unseen, and the next cycle tries again.
+- **Moly doesn't support them**: its robots.txt disallows the pages of the copies. Using the fields there is a configuration error at startup.
+- An already reported listing that got cheaper is judged again like a new one, and emailed only if it would be emailed as new.
 
 Then:
 
@@ -173,7 +209,7 @@ The email itself is grouped by site. The real emails are in Hungarian (the owner
 python3 -m pytest tests/ -v
 ```
 
-340 unit tests, no network calls or real email sends — price parsing, text normalization/matching, one dedicated fixture-based parsing test per site (all 5, plus Vinted's condition-vocabulary, seller-gate/cache, and session-token handling), dedup/cleanup/save-load round-tripping, email body formatting, the daily self-check's failure/no-failure logic, retry, consecutive-failure gate, and once-a-day scheduling, and the deal watchers (price-box/promotion parsing against fixtures mirroring the live markup, the alert rules, carrier-article selection, first-run summary, promotion change tracking, state persistence across a restart), the startup gates (state directory, mail credential parsing, `--check` and exit code 78, no import-time side effects), the pinned-versions check (it has to fail on every kind of drift), the optional memory check (it may fail, but never take a cycle down with it), the IPv4-only HTTP session and its User-Agent, and stopping on `SIGTERM` within seconds in the middle of a cycle.
+440 unit tests, no network calls or real email sends — price parsing, text normalization/matching, one dedicated fixture-based parsing test per site (all 5, plus Vinted's condition-vocabulary, seller-gate/cache, and session-token handling), the description filters (comparison, decision table, config errors, when a page is and isn't loaded), dedup/cleanup/save-load round-tripping, price drops, email body formatting, the daily self-check's failure/no-failure logic, retry, consecutive-failure gate, and once-a-day scheduling, and the deal watchers (price-box/promotion parsing against fixtures mirroring the live markup, the alert rules, carrier-article selection, first-run summary, promotion change tracking, state persistence across a restart), the startup gates (state directory, mail credential parsing, `--check` and exit code 78, no import-time side effects), the pinned-versions check (it has to fail on every kind of drift), the optional memory check (it may fail, but never take a cycle down with it), the IPv4-only HTTP session and its User-Agent, and stopping on `SIGTERM` within seconds in the middle of a cycle.
 
 ### Self-check: catching a silent break
 
@@ -186,6 +222,8 @@ It emails you **only when something is actually wrong**:
 | Fetch/parse error | The site is unreachable, blocking, or erroring | Yes |
 | 0 raw cards | The page loaded but no listings were found — selectors likely dead | Yes |
 | 0 matches, raw cards fine | Nothing for sale right now — the normal quiet state | **No** |
+
+If a search uses a description filter, the check also reads one listing's description on that site; not finding it is an error like the first row.
 
 That last row is the whole point: a zero-results day is not an incident, and getting an email about it every evening would train you to ignore the ones that matter.
 
@@ -249,10 +287,11 @@ product_monitor/
 ├── __init__.py          — re-exports the public API (SearchConfig, Advertisement, MonitorConfig, the scrapers, MultiMarketplaceMonitor, EMAIL_CONFIG)
 ├── config.py             — the startup gates (state directory, mail credential), paths derived from the package location (config file, manual-run log file), EMAIL_CONFIG
 ├── models.py              — SearchConfig / Advertisement / MonitorConfig dataclasses
+├── description.py         — the description filters: text comparison, decision, cache of the downloaded descriptions
 ├── email_notifier.py      — EmailNotifier (Gmail SMTP, sent from a thread pool so it doesn't block the event loop)
 ├── scrapers/
-│   ├── base.py             — BaseScraper (normalize_text/parse_price/matches_search_terms/create_advertisement + a prepare() hook, shared by all site scrapers)
-│   ├── hardverapro.py, moly.py, vatera.py, jofogas.py, vinted.py — one file per site, each implements build_search_url() and process_ad_item()/fetch_advertisements()
+│   ├── base.py             — BaseScraper (normalize_text/parse_price/matches_search_terms/create_advertisement, a prepare() hook and the paced page download, shared by all site scrapers)
+│   ├── hardverapro.py, moly.py, vatera.py, jofogas.py, vinted.py — one file per site, each implements build_search_url() and process_ad_item()/fetch_advertisements(), and all but Moly fetch_description()
 │   └── __init__.py          — re-exports the base class and all 5 site scrapers
 ├── deals/
 │   ├── xiaomiplanet.py      — price-box parser + watcher (own fast loop, see Deal watchers)
@@ -262,7 +301,7 @@ product_monitor/
 ├── monitor.py              — MultiMarketplaceMonitor: loads config, runs all configured searches concurrently (bounded by a semaphore), dedupes against the seen-ads JSON file, sends one grouped notification email, cleans up old entries, runs the daily self-check, sleeps until the next cycle; also runs the deal watchers (XiaomiPlanet as a separate asyncio task)
 └── main.py                  — entry point (`product_monitor.main:main`, also exposed as the `product-monitor` console script if installed): runs the startup gates (`preflight()`, also all that `--check` does), then the monitor
 
-tests/                    — 340 unit tests, no network calls (see Tests above)
+tests/                    — 440 unit tests, no network calls (see Tests above)
 scripts/                  — live_smoke_check.py, the manual/CI entry point to health_check.py;
                             check_pinned_deps.py, installed versions vs. the pins (run on the Pi)
 ```

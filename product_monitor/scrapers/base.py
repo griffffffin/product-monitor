@@ -1,8 +1,11 @@
+import asyncio
 import logging
 import re
+import time
 import unicodedata
+from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import AsyncIterator, Dict, List, Optional
 
 import aiohttp
 import lru
@@ -12,6 +15,10 @@ from ..models import Advertisement, SearchConfig
 
 class BaseScraper:
     """Base scraper class"""
+
+    # Seconds left between two requests to the site (its robots.txt Crawl-delay).
+    # 0 = requests are not serialised. Instance-overridable (tests set it to 0).
+    crawl_delay: float = 0.0
 
     def __init__(self, session: aiohttp.ClientSession):
         self.session = session
@@ -24,6 +31,38 @@ class BaseScraper:
 
         # Pre-compiled search term cache
         self.search_terms_cache: Dict[tuple, List[str]] = {}
+
+        self._request_lock = asyncio.Lock()
+        self._last_request_end: Optional[float] = None
+
+    @asynccontextmanager
+    async def request_slot(self) -> AsyncIterator[None]:
+        """Wrap a request to the site in this: with a crawl_delay the requests go
+        out one at a time, each at least that long after the previous one ended -
+        across every search of the site, since they share the scraper."""
+        if not self.crawl_delay:
+            yield
+            return
+        async with self._request_lock:
+            if self._last_request_end is not None:
+                wait = self._last_request_end + self.crawl_delay - time.monotonic()
+                if wait > 0:
+                    await asyncio.sleep(wait)
+            try:
+                yield
+            finally:
+                self._last_request_end = time.monotonic()
+
+    async def get_page(self, url: str) -> str:
+        """GET a page of the site, keeping to its crawl_delay. Raises on an error status."""
+        async with self.request_slot():
+            async with self.session.get(url, timeout=aiohttp.ClientTimeout(total=30)) as response:
+                response.raise_for_status()
+                return await response.text(encoding="utf-8")
+
+    async def get_search_page(self, url: str) -> str:
+        """GET a result list - also what the health check looks at."""
+        return await self.get_page(url)
 
     def normalize_text(self, text: str) -> str:
         """Normalize text using the LRU cache"""
@@ -128,3 +167,11 @@ class BaseScraper:
     async def fetch_advertisements(self, search_config: SearchConfig) -> List[Advertisement]:
         """Async fetch of listings"""
         raise NotImplementedError
+
+    async def fetch_description(self, ad: Advertisement) -> str:
+        """The description on the listing's own page, line by line as shown there,
+        preceded by the listing's attributes ("Méret: L"), which sellers rely on
+        instead of repeating them in the text. Raises DescriptionError when the
+        page has none where we expect it. Not needed for a listing whose
+        .description the result list already gave."""
+        raise NotImplementedError(f"{type(self).__name__}: no description")

@@ -8,7 +8,6 @@ import socket
 import sys
 import time
 from collections import defaultdict
-from dataclasses import asdict
 from datetime import date, datetime, timedelta
 from typing import Dict, List, Optional, Set
 
@@ -18,6 +17,7 @@ import aiohttp
 from . import health_check
 from .config import LOG_FILE, is_service_mode
 from .deals import AsusPromoWatcher, DealState, XiaomiPlanetWatcher
+from .description import DescriptionFilter
 from .email_notifier import EmailNotifier
 from .models import Advertisement, MonitorConfig
 from .scrapers import (
@@ -88,6 +88,9 @@ class MultiMarketplaceMonitor:
         self.session: Optional[aiohttp.ClientSession] = None
         self.scrapers: Dict[str, BaseScraper] = {}
 
+        # The searches' description filters (keeps the downloaded descriptions)
+        self.description_filter = DescriptionFilter()
+
     async def load_seen_ads(self) -> Dict[str, Advertisement]:
         """Async load of already-seen listings"""
         try:
@@ -147,7 +150,7 @@ class MultiMarketplaceMonitor:
                         batch_data = {}
 
                         for ad_id, ad in batch:
-                            batch_data[ad_id] = asdict(ad)
+                            batch_data[ad_id] = ad.to_saved()
 
                         batch_json = json.dumps(batch_data, ensure_ascii=False, indent=2)
                         # Remove the leading and trailing curly braces
@@ -287,7 +290,7 @@ class MultiMarketplaceMonitor:
 
     async def check_new_advertisements(self) -> List[Advertisement]:
         """Run every search, then record the results: new listings are marked
-        seen, saved and emailed.
+        seen, saved and emailed, and so are known ones that got cheaper.
 
         A shutdown can interrupt the searches (they are only network requests;
         nothing found so far counts as seen, so the next start finds it again),
@@ -308,7 +311,12 @@ class MultiMarketplaceMonitor:
                         logging.warning(f"Ismeretlen oldal: {search_config.site}")
                         return []
 
-                    return await scraper.fetch_advertisements(search_config)
+                    ads = await scraper.fetch_advertisements(search_config)
+                    if search_config.filters_description:
+                        ads = await self.description_filter.apply(
+                            scraper, search_config, ads, self.seen_ads
+                        )
+                    return ads
                 except Exception as e:
                     logging.error(f"Hiba {search_config.site} ellenőrzésekor: {e}")
                     return []
@@ -323,10 +331,22 @@ class MultiMarketplaceMonitor:
     async def _record_results(self, results: list) -> List[Advertisement]:
         """The searches' results -> seen, saved, emailed. See check_new_advertisements."""
         new_ads: List[Advertisement] = []
+        # Several searches can find the same listing, but it's emailed once: with
+        # the "check the description" note if any of them had a doubt about it.
+        notes = {
+            ad.id: ad.note
+            for result in results
+            if not isinstance(result, BaseException)
+            for ad in result
+            if ad.note
+        }
         for result in results:
             if isinstance(result, BaseException):
                 logging.error(f"Hiba a keresés során: {result}")
                 continue
+
+            for ad in result:
+                ad.note = notes.get(ad.id, "")
 
             if result:
                 site_new_ads = self._process_advertisements(result)
@@ -343,7 +363,9 @@ class MultiMarketplaceMonitor:
         return new_ads
 
     def _process_advertisements(self, advertisements: List[Advertisement]) -> List[Advertisement]:
-        """Process listings"""
+        """Update the seen listings; returns the ones to email: the new ones, and
+        the known ones that got cheaper (with .old_price set), however little. A
+        price rise is only recorded."""
         new_ads = []
         now = datetime.now().isoformat()
         changed = False
@@ -352,6 +374,7 @@ class MultiMarketplaceMonitor:
             if ad.id not in self.seen_ads_set:
                 # New listing
                 new_ads.append(ad)
+                ad.description = None  # done with; don't keep it in memory for weeks
                 self.seen_ads[ad.id] = ad
                 self.seen_ads_set.add(ad.id)
                 changed = True
@@ -366,6 +389,9 @@ class MultiMarketplaceMonitor:
                     logging.info(
                         f"Árváltozás: {ad.title} - {f'{existing_ad.price:_}'.replace('_', ' ')} Ft -> {f'{ad.price:_}'.replace('_', ' ')} Ft"
                     )
+                    if ad.price < existing_ad.price:
+                        ad.old_price = existing_ad.price
+                        new_ads.append(ad)
                     existing_ad.price = ad.price
                     changed = True
 
@@ -424,12 +450,13 @@ class MultiMarketplaceMonitor:
             )
 
             for i, ad in enumerate(site_ads, 1):
-                body_parts.extend(
-                    [
-                        f"{i}. {ad.title}\n",
-                        f"   Ár: {f'{ad.price:_}'.replace('_', ' ')} Ft\n" f"   Link: {ad.url}\n\n",
-                    ]
-                )
+                price = f"{ad.price:_} Ft".replace("_", " ")
+                if ad.old_price is not None:
+                    price += f" (olcsóbb lett, eddig {ad.old_price:_} Ft)".replace("_", " ")
+                body_parts.extend([f"{i}. {ad.title}\n", f"   Ár: {price}\n"])
+                if ad.note:
+                    body_parts.append(f"   {ad.note}\n")
+                body_parts.append(f"   Link: {ad.url}\n\n")
 
             body_parts.extend(["-" * 148, "\n\n"])
 

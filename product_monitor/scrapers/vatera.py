@@ -1,14 +1,43 @@
 from typing import List, Optional
 from urllib.parse import urljoin
 
-import aiohttp
 from bs4 import BeautifulSoup
 
+from ..description import DescriptionError, html_to_text
 from ..models import Advertisement, SearchConfig
 from .base import BaseScraper
 
 
 class VateraScraper(BaseScraper):
+    # robots.txt asks for no delay; this is for the description filters, which
+    # can load a few dozen listing pages in a row the first time.
+    crawl_delay = 1.0
+
+    async def fetch_description(self, ad: Advertisement) -> str:
+        return self.parse_description(await self.get_page(ad.url))
+
+    @staticmethod
+    def parse_description(html: str) -> str:
+        """The panel (the page has two copies, one for mobile) holds label/value
+        cells in one or more grids and, under a heading of its own, the seller's
+        text."""
+        panel = BeautifulSoup(html, "html.parser").select_one("#description-panel")
+        lines: List[str] = []
+        text = None
+        for heading in panel.select("h3") if panel else []:
+            if "leírása" in heading.get_text():  # "Eladó leírása a termékről"
+                text = "\n".join(html_to_text(e) for e in heading.find_next_siblings())
+        for grid in panel.select("h3 ~ div") if panel else []:
+            cells = [cell.get_text(" ", strip=True) for cell in grid.select(":scope > div")]
+            lines += [
+                f"{label} {value}"  # "Méret: 68"
+                for label, value in zip(cells[::2], cells[1::2])
+                if label.endswith(":")
+            ]
+        if text is None:
+            raise DescriptionError("nincs leírás az oldalon (#description-panel)")
+        return "\n".join([*lines, text])
+
     def build_search_url(self, search_config: SearchConfig) -> str:
         search_term = "+".join(search_config.search_terms)
         return f"https://www.vatera.hu/listings/?q={search_term}&sort=end_time"
@@ -52,11 +81,7 @@ class VateraScraper(BaseScraper):
 
     async def fetch_advertisements(self, search_config: SearchConfig) -> List[Advertisement]:
         try:
-            async with self.session.get(
-                self.build_search_url(search_config), timeout=aiohttp.ClientTimeout(total=30)
-            ) as response:
-                response.raise_for_status()
-                html = await response.text(encoding="utf-8")
+            html = await self.get_search_page(self.build_search_url(search_config))
 
             soup = BeautifulSoup(html, "html.parser")
             ad_items = soup.find_all("div", class_="gtm-impression")

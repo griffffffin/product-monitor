@@ -68,9 +68,16 @@ class TestProcessAdvertisements:
     def test_price_change_updates_existing_ad(self):
         ad = make_ad("Vatera_1", price=1000)
         monitor = bare_monitor(seen_ads={"Vatera_1": ad}, seen_ads_set={"Vatera_1"})
-        monitor._process_advertisements([make_ad("Vatera_1", price=800)])
+        cheaper = monitor._process_advertisements([make_ad("Vatera_1", price=800)])
         assert monitor.seen_ads["Vatera_1"].price == 800
         assert monitor._ads_changed is True
+        assert [(ad.price, ad.old_price) for ad in cheaper] == [(800, 1000)]
+
+    def test_price_rise_is_only_recorded(self):
+        ad = make_ad("Vatera_1", price=1000)
+        monitor = bare_monitor(seen_ads={"Vatera_1": ad}, seen_ads_set={"Vatera_1"})
+        assert monitor._process_advertisements([make_ad("Vatera_1", price=1200)]) == []
+        assert monitor.seen_ads["Vatera_1"].price == 1200
 
 
 class TestSeenAdsRoundTrip:

@@ -1,14 +1,58 @@
+import asyncio
 from typing import List, Optional
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import aiohttp
 from bs4 import BeautifulSoup
 
+from ..description import DescriptionError, html_to_text
 from ..models import Advertisement, SearchConfig
 from .base import BaseScraper
 
 
 class HardverAproScraper(BaseScraper):
+    crawl_delay = 1.0  # robots.txt: "crawl-delay: 1" (checked 2026-12-24)
+
+    # A new visitor's searches are redirected to the category's plain front page
+    # for the first ~5 seconds (measured 2026-12-24: redirected at 0-4.0 s,
+    # served at 5.2 s), i.e. the first searches after every service start. That
+    # page is full of listings which have nothing to do with the search, so it
+    # must not be taken for the result; the same request simply works a little later.
+    SEARCH_ATTEMPTS = 3
+    search_retry_delay = 6.0  # seconds; instance-overridable (tests set it to 0)
+
+    async def get_search_page(self, url: str) -> str:
+        requested = urlsplit(url).path
+        for attempt in range(self.SEARCH_ATTEMPTS):
+            if attempt:
+                await asyncio.sleep(self.search_retry_delay)
+            async with self.request_slot():
+                async with self.session.get(
+                    url, timeout=aiohttp.ClientTimeout(total=30)
+                ) as response:
+                    response.raise_for_status()
+                    landed_on = response.url.path
+                    if landed_on == requested or not requested.endswith("/keres.php"):
+                        return await response.text(encoding="utf-8")
+        raise RuntimeError(f"a keresés helyett ide irányított át: {landed_on}")
+
+    async def fetch_description(self, ad: Advertisement) -> str:
+        return self.parse_description(await self.get_page(ad.url))
+
+    @staticmethod
+    def parse_description(html: str) -> str:
+        soup = BeautifulSoup(html, "html.parser")
+        content = soup.select_one("div.uad-content")
+        if content is None:
+            raise DescriptionError("nincs leírás az oldalon (div.uad-content)")
+        # The inner element is the seller's text; next to it is the share menu
+        text = html_to_text(content.select_one("div.rtif-content") or content)
+        lines = [  # "Állapot: használt"
+            " ".join(cell.get_text(" ", strip=True) for cell in row.select("th, td"))
+            for row in soup.select("div.uad-details tr")
+        ]
+        return "\n".join([*lines, text])
+
     def build_search_url(self, search_config: SearchConfig) -> str:
         if search_config.url:
             return search_config.url
@@ -55,11 +99,7 @@ class HardverAproScraper(BaseScraper):
     async def fetch_advertisements(self, search_config: SearchConfig) -> List[Advertisement]:
         """Async fetch of listings"""
         try:
-            async with self.session.get(
-                self.build_search_url(search_config), timeout=aiohttp.ClientTimeout(total=30)
-            ) as response:
-                response.raise_for_status()
-                html = await response.text(encoding="utf-8")
+            html = await self.get_search_page(self.build_search_url(search_config))
 
             soup = BeautifulSoup(html, "html.parser")
             ad_items = soup.find_all("li", class_="media")

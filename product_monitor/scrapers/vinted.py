@@ -37,6 +37,7 @@ from urllib.parse import quote_plus
 import aiohttp
 from bs4 import BeautifulSoup, SoupStrainer
 
+from ..description import DescriptionError, html_to_text
 from ..models import Advertisement, SearchConfig
 from .base import BaseScraper
 
@@ -100,6 +101,10 @@ _MIN_REPRIME_INTERVAL_SECONDS = 60
 
 # Parse only <a> tags out of the ~7 MB page - never the whole DOM tree.
 _ONLY_ANCHORS = SoupStrainer("a")
+# Likewise the two parts of the ~1.7 MB item page that item_description() needs.
+# (A strainer sees the class attribute as one string, not class by class.)
+_ONLY_ATTRIBUTES = SoupStrainer("div", class_=re.compile(r"(^|\s)details-list__item(\s|$)"))
+_ONLY_DESCRIPTION = SoupStrainer("div", attrs={"itemprop": "description"})
 
 # "Állapot: " until 2026-11-26, "állapot: " since (likewise "Márka:"/"márka:").
 _STATUS_RE = re.compile(r"állapot: ", re.IGNORECASE)
@@ -136,6 +141,25 @@ def extract_seller_feedback(item_html: str):
     reputation = float(rep.group(1)) if rep else None
     count = int(cnt.group(1)) if cnt else None
     return reputation, count
+
+
+def item_description(item_html: str) -> str:
+    """The attributes ("Méret: L", "Szín: Kék") and the description from an item
+    detail page. Raises DescriptionError when it has neither."""
+    lines = []
+    attributes = BeautifulSoup(item_html, "html.parser", parse_only=_ONLY_ATTRIBUTES)
+    for row in attributes.find_all("div", class_="details-list__item"):
+        cells = row.find_all("div", class_="details-list__item-value")
+        if len(cells) == 2:
+            lines.append(": ".join(html_to_text(cell) for cell in cells))
+    soup = BeautifulSoup(item_html, "html.parser", parse_only=_ONLY_DESCRIPTION)
+    text = soup.find("div", attrs={"itemprop": "description"})
+    if text is not None:
+        # Styled to show the line breaks of the source
+        lines.append(html_to_text(text, keep_newlines=True))
+    if not lines:
+        raise DescriptionError("nincs leírás az oldalon (itemprop=description)")
+    return "\n".join(lines)
 
 
 def seller_is_trusted(reputation, count) -> bool:
@@ -406,7 +430,8 @@ class VintedScraper(BaseScraper):
             # fetch's referer is this catalog page, mimicking a click from results.
             advertisements = []
             for ad in candidates[:_MAX_SELLER_LOOKUPS]:
-                if await self._seller_trusted(ad.url, referer=url):
+                wants_description = ad if search_config.filters_description else None
+                if await self._seller_trusted(ad.url, referer=url, describe=wants_description):
                     advertisements.append(ad)
                     self.logger.info(f"Vinted: {ad.title} - {f'{ad.price:_}'.replace('_', ' ')} Ft")
 
@@ -416,11 +441,20 @@ class VintedScraper(BaseScraper):
             self.logger.error(f"Hiba Vinted hirdetések lekérésekor: {e}")
             return []
 
-    async def _seller_trusted(self, item_url: str, referer: Optional[str] = None) -> bool:
+    async def _seller_trusted(
+        self,
+        item_url: str,
+        referer: Optional[str] = None,
+        describe: Optional[Advertisement] = None,
+    ) -> bool:
         """Apply the seller-trust hard gate for one listing. Uses a per-item cache
         (avoids re-fetching a listing we already vetted) and paces the fetch. Any
         fetch/parse problem fails safe (untrusted) and is NOT cached, so a
-        transient hiccup never lets an unvetted seller through or sticks."""
+        transient hiccup never lets an unvetted seller through or sticks.
+
+        The page also holds the description: when it is loaded for `describe`, that
+        listing's .description is filled in, so the description filters needn't
+        load the same page again."""
         id_match = re.search(r"/items/(\d+)", item_url)
         cache_key = id_match.group(1) if id_match else item_url
 
@@ -438,11 +472,19 @@ class VintedScraper(BaseScraper):
         trusted = seller_is_trusted(reputation, count)
         self._seller_cache[cache_key] = (trusted, time.monotonic())
         self._prune_seller_cache()
+        if trusted and describe is not None:
+            try:
+                describe.description = item_description(item_html)
+            except DescriptionError:
+                pass  # fetch_description() will run into it too, and report it
         if not trusted:
             self.logger.debug(
                 f"Vinted eladó kiszűrve (rep={reputation}, értékelés={count}): {item_url}"
             )
         return trusted
+
+    async def fetch_description(self, ad: Advertisement) -> str:
+        return item_description(await self._paced_get(ad.url, referer=BASE_URL))
 
     def _prune_seller_cache(self) -> None:
         """Keep the cache from growing without bound (books stay tiny, but a

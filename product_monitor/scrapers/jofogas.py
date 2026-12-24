@@ -1,9 +1,9 @@
 import json
 from typing import List, Optional
 
-import aiohttp
 from bs4 import BeautifulSoup
 
+from ..description import DescriptionError, html_to_text
 from ..models import Advertisement, SearchConfig
 from .base import BaseScraper
 
@@ -46,21 +46,40 @@ class JofogasScraper(BaseScraper):
             if not url:
                 return None
 
-            return self.create_advertisement(
+            ad = self.create_advertisement(
                 str(ad_id), title, int(price), url, "Jofogas", search_config.get_search_id()
             )
+            ad.description = self.item_description(item)
+            return ad
 
         except Exception as e:
             self.logger.debug(f"Hiba Jófogás hirdetés feldolgozásakor: {e}")
             return None
 
+    @staticmethod
+    def item_description(item: dict) -> Optional[str]:
+        """The result list carries every listing's whole description (compared with
+        a listing's own page, 2026-12-24: identical), so no page is ever loaded
+        for it. None if this one has no "body" field."""
+        body = item.get("body")
+        if not isinstance(body, str):
+            return None
+        lines = []
+        for parameter in item.get("parameters") or []:
+            if parameter.get("key") in ("zipcode", "city"):  # where, not what
+                continue
+            values = [str(v.get("label")) for v in parameter.get("values") or []]
+            lines.append(f"{parameter.get('label')}: {', '.join(values)}")
+        # The <div> keeps bs4 from warning about a body that is just a link
+        text = html_to_text(BeautifulSoup(f"<div>{body}</div>", "html.parser"), keep_newlines=True)
+        return "\n".join([*lines, text])
+
+    async def fetch_description(self, ad: Advertisement) -> str:
+        raise DescriptionError('a találati listában nincs leírás ("body" mező)')
+
     async def fetch_advertisements(self, search_config: SearchConfig) -> List[Advertisement]:
         try:
-            async with self.session.get(
-                self.build_search_url(search_config), timeout=aiohttp.ClientTimeout(total=30)
-            ) as response:
-                response.raise_for_status()
-                html = await response.text()
+            html = await self.get_search_page(self.build_search_url(search_config))
 
             soup = BeautifulSoup(html, "html.parser")
             # find() on a tag selector realistically always returns a Tag (or
